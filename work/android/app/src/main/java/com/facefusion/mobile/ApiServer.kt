@@ -73,7 +73,7 @@ class ApiServer(
     // Two threads, not one: a client that opens a connection and stalls would otherwise
     // hold the door shut for everyone. The NPU work behind them is serialised by PipeGuard
     // regardless, so this is about liveness, not parallelism.
-    private val workers = Executors.newFixedThreadPool(2)
+    private val workers = Executors.newFixedThreadPool(4)
 
     // ---- the warm pipeline, across requests
     //
@@ -310,6 +310,7 @@ class ApiServer(
         req.method == "POST" && req.path == "/animate_photo" -> animatePhoto(req, out)
         req.method == "POST" && req.path == "/animate_audio" -> animateAudio(req, out)
         req.method == "POST" && req.path == "/animate" -> animate(req, out)
+        req.method == "POST" && req.path == "/reset" -> resetLock(out)
         else -> respond(out, 404, "application/json", json("error" to "no route ${req.method} ${req.path}"))
     }
 
@@ -342,6 +343,7 @@ class ApiServer(
             "source_set" to (sourceBgr != null),
             "busy" to (PipeGuard.holder != null),
             "holder" to PipeGuard.holder,
+            "held_secs" to (PipeGuard.heldForMs() / 1000L),
             "enhancer" to ModelPaths.present(ModelPaths.dir(ctx), tier, "gpen"),
             "face_editor" to ModelPaths.present(ModelPaths.dir(ctx), tier, ModelPaths.LIVEPORTRAIT),
         ))
@@ -463,6 +465,7 @@ class ApiServer(
                 outputFps = opts.outputFps,
                 onProgress = { done, _ -> frames = done },
                 onLog = { log(it) },
+                isCancelled = { PipeGuard.isCancelled() || !running.get() },
                 lipSync = opts.lipSync,
             ).swap(inFile.absolutePath, outFile.absolutePath)
             r.fold({
@@ -534,8 +537,13 @@ class ApiServer(
             ?: return respond(out, 409, "application/json", json("error" to "POST /animate_photo first"))
         val driverFile = req.bodyFile?.takeIf { it.exists() && it.length() > 0 }
         val outFile = File(ctx.cacheDir, "api_anim_out.mp4")
-        val baseOpts = SwapOptions.load(ctx).overrides(req.query)
-        val wantLipSync = baseOpts.lipSync && (animVoiceFile?.exists() == true)
+        val wantVoice = animVoiceFile?.exists() == true
+        val rawOpts = SwapOptions.load(ctx).overrides(req.query)
+        val wantLipSync = rawOpts.lipSync || wantVoice
+        val baseOpts = rawOpts.copy(
+            faceEdit = rawOpts.faceEdit || (driverFile != null),
+            lipSync = wantLipSync,
+        )
         if (driverFile == null && !wantLipSync) {
             return respond(out, 400, "application/json", json("error" to "provide driver MP4 body or POST /animate_audio with lip_sync=1"))
         }
@@ -565,6 +573,7 @@ class ApiServer(
                 voicePath = if (wantLipSync) animVoiceFile?.absolutePath else null,
                 onProgress = { done, _ -> frames = done },
                 onLog = { log(it) },
+                isCancelled = { PipeGuard.isCancelled() || !running.get() },
             ).run(photo, animPhotoW, animPhotoH, driverFile?.absolutePath, outFile.absolutePath)
             r.fold({
                 val secs = (System.currentTimeMillis() - t0) / 1000.0
@@ -574,6 +583,16 @@ class ApiServer(
                 respond(out, 500, "application/json", json("error" to describe(it)))
             })
         }
+    }
+
+
+    /** Cancel any stuck job and clear PipeGuard so the server recovers without restarting the app. */
+    private fun resetLock(out: OutputStream) {
+        val wasBusy = PipeGuard.forceReset()
+        loadedOpts = null
+        sourceApplied = false
+        log("api reset: was_busy=$wasBusy")
+        respond(out, 200, "application/json", json("ok" to true, "was_busy" to wasBusy))
     }
 
     // ------------------------------------------------------------------ pipeline

@@ -34,6 +34,11 @@ class ApiService : Service() {
             shutdown()
             return START_NOT_STICKY
         }
+        if (intent?.action == ACTION_RESET) {
+            val wasBusy = PipeGuard.forceReset()
+            log = (log + "manual reset: was_busy=$wasBusy\n").takeLast(4000)
+            return START_NOT_STICKY
+        }
         if (server != null) return START_NOT_STICKY
 
         val lan = intent?.getBooleanExtra(EXTRA_LAN, false) ?: false
@@ -102,6 +107,9 @@ class ApiService : Service() {
         val stop = PendingIntent.getService(
             this, 1, Intent(this, ApiService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val reset = PendingIntent.getService(
+            this, 2, Intent(this, ApiService::class.java).setAction(ACTION_RESET),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         return Notification.Builder(this, CHANNEL)
             // NOT stat_sys_upload: that is an upload ARROW, and it made a phone that is
             // merely listening look like a phone that is sending something off it -- the
@@ -112,6 +120,7 @@ class ApiService : Service() {
             .setContentText(text)
             .setOngoing(true)
             .setContentIntent(open)
+            .addAction(Notification.Action.Builder(null, "Reset", reset).build())
             .addAction(Notification.Action.Builder(null, "Stop", stop).build())
             .build()
     }
@@ -131,6 +140,7 @@ class ApiService : Service() {
         private const val CHANNEL = "api_server"
         private const val NOTIF_ID = 1002
         private const val ACTION_STOP = "com.facefusion.mobile.STOP_API"
+        private const val ACTION_RESET = "com.facefusion.mobile.RESET_API"
         private const val EXTRA_LAN = "lan"
         private const val PREFS = "ffapi"
 
