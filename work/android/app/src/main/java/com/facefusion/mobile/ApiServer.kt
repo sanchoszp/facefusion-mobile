@@ -311,6 +311,7 @@ class ApiServer(
         req.method == "POST" && req.path == "/animate_audio" -> animateAudio(req, out)
         req.method == "POST" && req.path == "/animate" -> animate(req, out)
         req.method == "POST" && req.path == "/reset" -> resetLock(out)
+        req.method == "POST" && req.path == "/unload" -> unloadPipeline(out)
         else -> respond(out, 404, "application/json", json("error" to "no route ${req.method} ${req.path}"))
     }
 
@@ -478,6 +479,9 @@ class ApiServer(
                 // arrived at the client as {"error":""}. The TYPE is the useful half.
                 respond(out, 500, "application/json", json("error" to describe(it)))
             })
+            runCatching { NativePipe.release() }
+            loadedOpts = null
+            sourceApplied = false
         }
     }
 
@@ -582,6 +586,9 @@ class ApiServer(
             }, {
                 respond(out, 500, "application/json", json("error" to describe(it)))
             })
+            runCatching { NativePipe.release() }
+            loadedOpts = null
+            sourceApplied = false
         }
     }
 
@@ -589,10 +596,30 @@ class ApiServer(
     /** Cancel any stuck job and clear PipeGuard so the server recovers without restarting the app. */
     private fun resetLock(out: OutputStream) {
         val wasBusy = PipeGuard.forceReset()
+        runCatching { NativePipe.release() }
         loadedOpts = null
         sourceApplied = false
         log("api reset: was_busy=$wasBusy")
         respond(out, 200, "application/json", json("ok" to true, "was_busy" to wasBusy))
+    }
+
+    /** Release Hexagon NPU / QNN models cleanly so another app (e.g. Nightmare Mobile) can use the NPU without err 1007. */
+    private fun unloadPipeline(out: OutputStream) {
+        if (PipeGuard.acquire("api-unload", 5_000L)) {
+            try {
+                if (loadedOpts != null) {
+                    runCatching { NativePipe.release() }
+                }
+                loadedOpts = null
+                sourceApplied = false
+                log("api unload: NPU released")
+            } finally {
+                PipeGuard.release()
+            }
+            respond(out, 200, "application/json", json("ok" to true))
+        } else {
+            respond(out, 503, "application/json", json("error" to PipeGuard.busyMessage()))
+        }
     }
 
     // ------------------------------------------------------------------ pipeline
