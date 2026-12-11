@@ -86,6 +86,10 @@ class ApiServer(
     private var sourceH = 0
     private var loadedOpts: SwapOptions? = null
     private var sourceApplied = false
+    private var animPhotoBgr: ByteArray? = null
+    private var animPhotoW = 0
+    private var animPhotoH = 0
+    private var animVoiceFile: File? = null
     private var lastSeq = -2
 
     fun start(): Int {
@@ -206,7 +210,7 @@ class ApiServer(
         val len = headers["content-length"]?.toLongOrNull() ?: 0L
 
         // A video goes to disk as it arrives and is never held whole.
-        if (path == "/swap_video") {
+        if (path == "/swap_video" || path == "/animate") {
             if (len > MAX_UPLOAD)
                 throw IllegalArgumentException("upload over ${MAX_UPLOAD / 1048576} MB")
             val f = File(ctx.cacheDir, "api_in.mp4")
@@ -303,6 +307,9 @@ class ApiServer(
         req.method == "POST" && req.path == "/source" -> source(req, out)
         req.method == "POST" && req.path == "/swap" -> swap(req, out)
         req.method == "POST" && req.path == "/swap_video" -> swapVideo(req, out)
+        req.method == "POST" && req.path == "/animate_photo" -> animatePhoto(req, out)
+        req.method == "POST" && req.path == "/animate_audio" -> animateAudio(req, out)
+        req.method == "POST" && req.path == "/animate" -> animate(req, out)
         else -> respond(out, 404, "application/json", json("error" to "no route ${req.method} ${req.path}"))
     }
 
@@ -466,6 +473,101 @@ class ApiServer(
                 // `message` alone is not enough and this cost a debugging round trip:
                 // MediaCodec.CodecException carries an empty one, so the whole failure
                 // arrived at the client as {"error":""}. The TYPE is the useful half.
+                respond(out, 500, "application/json", json("error" to describe(it)))
+            })
+        }
+    }
+
+    /** Upload target portrait photo (JPEG/PNG bytes) for POST /animate (face_animator + lip_syncer). */
+    private fun animatePhoto(req: Request, out: OutputStream) {
+        val soft = decodeSoft(req.body) ?: return respond(
+            out, 400, "application/json", json("error" to "could not decode image")
+        )
+        withPipeline(out, SwapOptions.load(ctx).overrides(req.query), applySource = false) { _ ->
+            val px = IntArray(soft.width * soft.height)
+            soft.getPixels(px, 0, soft.width, 0, 0, soft.width, soft.height)
+            val w = soft.width and 1.inv()
+            val h = soft.height and 1.inv()
+            var bgr = NativePipe.argbToBgr(px, soft.width, soft.height)
+            if (w != soft.width || h != soft.height) {
+                bgr = NativePipe.resizeBgr(bgr, soft.width, soft.height, w, h)
+                    ?: return@withPipeline respond(out, 500, "application/json", json("error" to "resize failed"))
+            }
+            val gate = ContentGate.inspectImage(bgr, w, h)
+            log("api animate_photo score %+.3f".format(gate.score))
+            if (!gate.permitted) {
+                return@withPipeline respond(
+                    out, 403, "application/json",
+                    json(
+                        "error" to ContentGate.messageEnglish(ctx, R.string.gate_subject_source_image, gate),
+                        "verdict" to gate.verdict.name,
+                        "score" to gate.score
+                    )
+                )
+            }
+            animPhotoBgr = bgr
+            animPhotoW = w
+            animPhotoH = h
+            respond(out, 200, "application/json", json("ok" to true, "width" to w, "height" to h))
+        }
+    }
+
+    /** Upload voice audio bytes (OGG/MP3/WAV/M4A) for POST /animate lip_sync=1. */
+    private fun animateAudio(req: Request, out: OutputStream) {
+        if (req.body.isEmpty()) {
+            return respond(out, 400, "application/json", json("error" to "empty audio body"))
+        }
+        val f = File(ctx.cacheDir, "api_voice.audio").apply { writeBytes(req.body) }
+        animVoiceFile = f
+        respond(out, 200, "application/json", json("ok" to true, "bytes" to req.body.size))
+    }
+
+    /**
+     * Animate the uploaded photo (from POST /animate_photo) using an optional driver MP4 body
+     * (face_animator) and optional voice audio (from POST /animate_audio) via PortraitVideo + EDTalk lip_sync.
+     */
+    private fun animate(req: Request, out: OutputStream) {
+        val photo = animPhotoBgr
+            ?: return respond(out, 409, "application/json", json("error" to "POST /animate_photo first"))
+        val driverFile = req.bodyFile?.takeIf { it.exists() && it.length() > 0 }
+        val outFile = File(ctx.cacheDir, "api_anim_out.mp4")
+        val baseOpts = SwapOptions.load(ctx).overrides(req.query)
+        val wantLipSync = baseOpts.lipSync && (animVoiceFile?.exists() == true)
+        if (driverFile == null && !wantLipSync) {
+            return respond(out, 400, "application/json", json("error" to "provide driver MP4 body or POST /animate_audio with lip_sync=1"))
+        }
+        withPipeline(out, baseOpts, applySource = false) { opts ->
+            if (driverFile != null) {
+                val gate = ContentGate.inspectClip(driverFile)
+                log("api animate driver content: %s, worst %+.3f".format(gate.detail, gate.score))
+                if (!gate.permitted) {
+                    respond(
+                        out, 403, "application/json",
+                        json(
+                            "error" to ContentGate.messageEnglish(ctx, R.string.gate_subject_target_video, gate),
+                            "verdict" to gate.verdict.name,
+                            "score" to gate.score,
+                            "detail" to gate.detail
+                        )
+                    )
+                    return@withPipeline
+                }
+            }
+            val t0 = System.currentTimeMillis()
+            var frames = 0
+            val fps = if (opts.outputFps > 0) opts.outputFps else 24
+            val r = PortraitVideo(
+                fps = fps,
+                lipSync = wantLipSync,
+                voicePath = if (wantLipSync) animVoiceFile?.absolutePath else null,
+                onProgress = { done, _ -> frames = done },
+                onLog = { log(it) },
+            ).run(photo, animPhotoW, animPhotoH, driverFile?.absolutePath, outFile.absolutePath)
+            r.fold({
+                val secs = (System.currentTimeMillis() - t0) / 1000.0
+                log("api animate: %d frames in %.1f s".format(frames, secs))
+                respondFile(out, "video/mp4", outFile)
+            }, {
                 respond(out, 500, "application/json", json("error" to describe(it)))
             })
         }
