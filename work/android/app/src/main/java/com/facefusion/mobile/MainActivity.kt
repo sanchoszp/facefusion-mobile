@@ -178,6 +178,7 @@ class MainActivity : ComponentActivity() {
                         modifier = Modifier.weight(1f),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = if (ApiService.running) Color(0xFF8B2635) else Color(0xFF238636),
+                            contentColor = Color.White,
                         ),
                     ) {
                         Text(if (ApiService.running) "Стоп API" else "Старт API")
@@ -262,7 +263,7 @@ class MainActivity : ComponentActivity() {
                             OutlinedButton(
                                 onClick = {
                                     val chain = ModelPaths.tierChain(this@MainActivity).joinToString(",")
-                                    DownloadService.start(this@MainActivity, chain, listOf(ModelPaths.LIVEPORTRAIT))
+                                    DownloadService.start(this@MainActivity, chain, ModelPaths.filesFor(tier, ModelPaths.LIVEPORTRAIT))
                                 },
                                 modifier = Modifier.weight(1f),
                             ) {
@@ -273,7 +274,7 @@ class MainActivity : ComponentActivity() {
                             OutlinedButton(
                                 onClick = {
                                     val chain = ModelPaths.tierChain(this@MainActivity).joinToString(",")
-                                    DownloadService.start(this@MainActivity, chain, listOf("edtalk"))
+                                    DownloadService.start(this@MainActivity, chain, ModelPaths.filesFor(tier, "edtalk"))
                                 },
                                 modifier = Modifier.weight(1f),
                             ) {
