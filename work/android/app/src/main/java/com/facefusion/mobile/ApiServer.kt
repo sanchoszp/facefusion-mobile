@@ -480,31 +480,34 @@ class ApiServer(
 
     /** Upload target portrait photo (JPEG/PNG bytes) for POST /animate (face_animator + lip_syncer). */
     private fun animatePhoto(req: Request, out: OutputStream) {
-        val soft = decodeSoft(req.body) ?: return respond(
-            out, 400, "application/json", json("error" to "could not decode image")
-        )
+        val bmp = decode(req.body)
+            ?: return respond(out, 400, "application/json", json("error" to "cannot decode image"))
         withPipeline(out, SwapOptions.load(ctx).overrides(req.query), applySource = false) { _ ->
-            val px = IntArray(soft.width * soft.height)
-            soft.getPixels(px, 0, soft.width, 0, 0, soft.width, soft.height)
-            val w = soft.width and 1.inv()
-            val h = soft.height and 1.inv()
-            var bgr = NativePipe.argbToBgr(px, soft.width, soft.height)
-            if (w != soft.width || h != soft.height) {
-                bgr = NativePipe.resizeBgr(bgr, soft.width, soft.height, w, h)
-                    ?: return@withPipeline respond(out, 500, "application/json", json("error" to "resize failed"))
-            }
-            val gate = ContentGate.inspectImage(bgr, w, h)
+            val gate = ContentGate.inspectStill(bmp)
             log("api animate_photo score %+.3f".format(gate.score))
             if (!gate.permitted) {
-                return@withPipeline respond(
+                respond(
                     out, 403, "application/json",
                     json(
                         "error" to ContentGate.messageEnglish(ctx, R.string.gate_subject_source_image, gate),
                         "verdict" to gate.verdict.name,
-                        "score" to gate.score
+                        "score" to gate.score,
+                        "detail" to gate.detail
                     )
                 )
+                return@withPipeline
             }
+            val raw = bmp.asArgb8888()
+            val w = (raw.width / 2) * 2
+            val h = (raw.height / 2) * 2
+            val soft = if (w != raw.width || h != raw.height) {
+                Bitmap.createScaledBitmap(raw, w, h, true)
+            } else {
+                raw
+            }
+            val px = IntArray(w * h)
+            soft.getPixels(px, 0, w, 0, 0, w, h)
+            val bgr = NativePipe.argbToBgr(px, w, h)
             animPhotoBgr = bgr
             animPhotoW = w
             animPhotoH = h
