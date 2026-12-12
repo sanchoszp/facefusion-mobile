@@ -7,12 +7,6 @@ import android.os.IBinder
 
 /**
  * Isolated `:npu` worker process hosting [ApiServer] on loopback port [WORKER_PORT].
- *
- * Because QNN/Hexagon FastRPC (`g_be` in `libffnative.so`) is process-global and can go
- * stale (`err 1007`), running inference here lets [ApiService] (in the main foreground
- * process) stay alive continuously while killing and respawning only this `:npu` process
- * between jobs — completely avoiding Android 13 / ColorOS 13 `START_STICKY` backoff and
- * background ForegroundService start restrictions.
  */
 class NpuWorkerService : Service() {
 
@@ -22,6 +16,10 @@ class NpuWorkerService : Service() {
     override fun onBind(intent: Intent?): IBinder {
         synchronized(this) {
             if (server == null) {
+                if (ModelPaths.forcedBackend(applicationContext) == ModelPaths.NCNN_TIER) {
+                    ModelPaths.setForcedBackend(applicationContext, "auto")
+                }
+                ModelPaths.apply(applicationContext)
                 val s = ApiServer(
                     ctx = applicationContext,
                     allowLan = false,
