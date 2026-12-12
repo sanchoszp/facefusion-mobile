@@ -66,6 +66,7 @@ class ApiServer(
      */
     private val allowLan: Boolean,
     private val log: (String) -> Unit,
+    private val bindPort: Int = PORT,
 ) {
 
     private var socket: ServerSocket? = null
@@ -97,11 +98,11 @@ class ApiServer(
                    else InetAddress.getByName("127.0.0.1")
         val s = ServerSocket()
         s.reuseAddress = true
-        s.bind(InetSocketAddress(addr, PORT), 8)
+        s.bind(InetSocketAddress(addr, bindPort), 8)
         socket = s
         running.set(true)
         Thread({ acceptLoop(s) }, "ffapi-accept").apply { isDaemon = true }.start()
-        log("API listening on " + (if (allowLan) lanUrl(ctx) else "http://127.0.0.1:$PORT"))
+        log("API listening on " + (if (allowLan) lanUrl(ctx) else "http://127.0.0.1:$bindPort"))
         return s.localPort
     }
 
@@ -312,6 +313,11 @@ class ApiServer(
         req.method == "POST" && req.path == "/animate" -> animate(req, out)
         req.method == "POST" && req.path == "/reset" -> resetLock(out)
         req.method == "POST" && req.path == "/unload" -> unloadPipeline(out)
+        req.method == "POST" && req.path == "/restart" -> {
+            log("api restart: respawning fresh process for clean QNN/NPU state")
+            respond(out, 200, "application/json", json("ok" to true, "restarting" to true))
+            NpuWorkerService.killSelfSoon()
+        }
         else -> respond(out, 404, "application/json", json("error" to "no route ${req.method} ${req.path}"))
     }
 
@@ -544,8 +550,9 @@ class ApiServer(
         val wantVoice = animVoiceFile?.exists() == true
         val rawOpts = SwapOptions.load(ctx).overrides(req.query)
         val wantLipSync = rawOpts.lipSync || wantVoice
+        val wantLiveMotion = req.query["live_motion"]?.let { it == "1" || it.equals("true", true) } ?: false
         val baseOpts = rawOpts.copy(
-            faceEdit = rawOpts.faceEdit || (driverFile != null),
+            faceEdit = rawOpts.faceEdit || (driverFile != null) || wantLiveMotion,
             lipSync = wantLipSync,
         )
         if (driverFile == null && !wantLipSync) {
@@ -574,6 +581,7 @@ class ApiServer(
             val r = PortraitVideo(
                 fps = fps,
                 lipSync = wantLipSync,
+                liveMotion = wantLiveMotion,
                 voicePath = if (wantLipSync) animVoiceFile?.absolutePath else null,
                 onProgress = { done, _ -> frames = done },
                 onLog = { log(it) },
@@ -751,6 +759,9 @@ private fun SwapOptions.overrides(q: Map<String, String>): SwapOptions {
     return copy(
         weight = f("weight")?.coerceIn(0f, 1f) ?: weight,
         maskBlur = f("blur")?.coerceIn(0f, 1f) ?: maskBlur,
+        maskPadding = q["padding"]?.split(",")?.mapNotNull { it.trim().toIntOrNull()?.coerceIn(0, 100) }
+            ?.takeIf { it.size == 4 } ?: maskPadding,
+        lipSyncWeight = f("lip_weight")?.coerceIn(0f, 1f) ?: lipSyncWeight,
         detectorScore = f("detector")?.coerceIn(0f, 1f) ?: detectorScore,
         pixelBoost = i("boost")?.coerceIn(1, 4) ?: pixelBoost,
         largestOnly = b("largest") ?: largestOnly,

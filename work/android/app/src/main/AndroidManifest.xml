@@ -125,5 +125,11 @@
             android:name=".ApiService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+
+        <!-- Isolated NPU worker process: holds QNN/Hexagon FastRPC session and can be killed cleanly after every job without touching ApiService. -->
+        <service
+            android:name=".NpuWorkerService"
+            android:exported="false"
+            android:process=":npu" />
     </application>
 </manifest>

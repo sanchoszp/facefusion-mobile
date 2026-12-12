@@ -26,6 +26,7 @@ class PortraitVideo(
     /** Frames per second to write. A driver slower than this keeps its own rate. */
     private val fps: Int = 25,
     private val lipSync: Boolean = false,
+    private val liveMotion: Boolean = false,
     private val voicePath: String? = null,
     private val voiceTrimStartUs: Long = 0L,
     private val voiceTrimEndUs: Long = Long.MAX_VALUE,
@@ -199,9 +200,16 @@ class PortraitVideo(
         }
 
         if (driverPath == null) {
-            for (i in 0 until expected) {
-                if (isCancelled()) { cancelled = true; break }
-                emit(null, i * frameUs)
+            try {
+                for (i in 0 until expected) {
+                    if (isCancelled()) { cancelled = true; break }
+                    if (liveMotion && NativePipe.hasFaceEditor()) {
+                        NativePipe.setFaceEditor(true, proceduralSliders(i.toDouble() / rate.toDouble()))
+                    }
+                    emit(null, i * frameUs)
+                }
+            } finally {
+                if (liveMotion) NativePipe.setFaceEditor(false, FloatArray(14))
             }
         } else {
             val ex = extractor!!; val dec = decoder!!
@@ -277,5 +285,33 @@ class PortraitVideo(
                   ms.toDouble() / written, written, ms / 1000.0))
         NativePipe.stageMillis().takeIf { it.isNotEmpty() }?.let(onLog)
         outputPath
+    }
+
+    /**
+     * Smooth procedural LivePortrait face_editor sliders (m.scale & m.translation stay 100% locked):
+     * natural blink every ~3.1s + gentle conversational head pitch/yaw/roll + subtle brows/gaze.
+     * Mouth sliders (4..10) remain 0 so EDTalk drives lips cleanly without distortion.
+     */
+    private fun proceduralSliders(t: Double): FloatArray {
+        val s = FloatArray(14)
+        val twoPi = 2.0 * kotlin.math.PI
+        s[0] = (0.08 * kotlin.math.sin(twoPi * t / 2.9)).toFloat()          // eyebrow_direction
+        s[1] = (0.06 * kotlin.math.sin(twoPi * t / 4.3 + 0.4)).toFloat()    // eye_gaze_horizontal
+        s[2] = (0.03 * kotlin.math.sin(twoPi * t / 5.1 + 1.0)).toFloat()    // eye_gaze_vertical
+
+        // Natural blink: first blink at 1.3s, then every 3.1s, duration 0.22s
+        val period = 3.1
+        val phase = ((t - 1.3) % period + period) % period
+        val blinkDur = 0.22
+        if (t >= 1.3 && phase < blinkDur) {
+            val u = phase / blinkDur
+            val bell = kotlin.math.sin(kotlin.math.PI * u)
+            s[3] = (-0.88 * bell * bell).toFloat()                          // eye_open_ratio
+        }
+
+        s[11] = (0.11 * kotlin.math.sin(twoPi * t / 3.8)).toFloat()         // ~±2.2 deg pitch
+        s[12] = (0.07 * kotlin.math.sin(twoPi * t / 5.4 + 0.6)).toFloat()   // ~±4.2 deg yaw
+        s[13] = (0.14 * kotlin.math.sin(twoPi * t / 4.7 + 1.2)).toFloat()   // ~±2.1 deg roll
+        return s
     }
 }
