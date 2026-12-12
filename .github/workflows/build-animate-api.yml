@@ -19,9 +19,15 @@ jobs:
           distribution: 'temurin'
 
       - name: Extract prebuilt native libraries from latest official release APK
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p /tmp/prebuilt_native/arm64-v8a
-          APK_URL=$(curl -s https://api.github.com/repos/AbrahamPaulJ/facefusion-mobile/releases/latest             | python3 -c "import sys,json; r=json.load(sys.stdin); print(next(a['browser_download_url'] for a in r['assets'] if a['name'].endswith('.apk')))")
+          APK_URL=$(curl -fsSL \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            https://api.github.com/repos/AbrahamPaulJ/facefusion-mobile/releases/latest \
+            | python3 -c "import sys,json; r=json.load(sys.stdin); print(next(a['browser_download_url'] for a in r['assets'] if a['name'].endswith('.apk')))")
           echo "Downloading official release APK: $APK_URL"
           curl -fL "$APK_URL" -o /tmp/upstream.apk
           unzip -j /tmp/upstream.apk "lib/arm64-v8a/*.so" -d /tmp/prebuilt_native/arm64-v8a/
